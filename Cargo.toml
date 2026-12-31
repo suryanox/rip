@@ -1,8 +1,8 @@
 [package]
 name = "rip"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "A TUI to list processes bound to ports and kill them interactively"
+description = "A TUI to browse running apps, ports and processes and kill them"
 license = "MIT"
 repository = "https://github.com/suryanox/rip"
 authors = ["suryanox"]
