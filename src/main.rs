@@ -1,11 +1,12 @@
+use std::collections::HashSet;
 use std::io::{self, stdout};
 use std::process::Command;
 use std::time::Duration;
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
+    event::{self, Event, KeyCode, KeyEventKind},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
     prelude::*,
@@ -44,8 +45,16 @@ impl App {
     }
 
     fn refresh_processes(&mut self) {
-        self.processes = get_port_processes();
-        self.message = Some(format!("Found {} processes", self.processes.len()));
+        match get_port_processes() {
+            Ok(processes) => {
+                self.processes = processes;
+                self.message = Some(format!("Found {} network bindings", self.processes.len()));
+            }
+            Err(error) => {
+                self.processes.clear();
+                self.message = Some(format!("Failed to discover listeners: {error}"));
+            }
+        }
 
         if self.processes.is_empty() {
             self.list_state.select(None);
@@ -136,66 +145,81 @@ fn format_memory(kb: u64) -> String {
     }
 }
 
-fn get_port_processes() -> Vec<PortProcess> {
+fn get_port_processes() -> io::Result<Vec<PortProcess>> {
     let output = Command::new("lsof")
-        .args(["-iTCP", "-iUDP", "-sTCP:LISTEN", "-P", "-n"])
-        .output();
+        // Field mode is stable; parsing the human-readable table loses fields
+        // whenever NAME contains spaces, such as "TCP *:3000 (LISTEN)".
+        // Query all internet sockets, not just TCP listeners. Applications
+        // using an established TCP connection are still network-bound.
+        .args(["-nP", "-i", "-FpcPn"])
+        .output()?;
 
-    let output = match output {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(io::Error::other(if error.is_empty() {
+            format!("lsof exited with {}", output.status)
+        } else {
+            error
+        }));
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let bindings = parse_lsof_output(&stdout);
     let mut processes = Vec::new();
-    let mut seen_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-
-    for line in stdout.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 9 {
-            continue;
-        }
-
-        let name = parts[0].to_string();
-        let pid: u32 = match parts[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        if seen_pids.contains(&pid) {
-            continue;
-        }
-
-        let protocol = if parts[4].contains("TCP") || parts[7].contains("TCP") {
-            "TCP".to_string()
-        } else if parts[4].contains("UDP") || parts[7].contains("UDP") {
-            "UDP".to_string()
-        } else {
-            "???".to_string()
-        };
-
-        let addr_field = parts[8];
-        let port: u16 = if let Some(port_str) = addr_field.rsplit(':').next() {
-            port_str.parse().unwrap_or(0)
-        } else {
-            0
-        };
-
-        if port > 0 {
-            seen_pids.insert(pid);
-            let memory_kb = get_memory_for_pid(pid);
-            processes.push(PortProcess {
-                pid,
-                port,
-                protocol,
-                name,
-                memory_kb,
-            });
-        }
+    for (pid, port, protocol, name) in bindings {
+        processes.push(PortProcess {
+            pid,
+            port,
+            protocol,
+            name,
+            memory_kb: get_memory_for_pid(pid),
+        });
     }
 
     processes.sort_by_key(|p| p.port);
-    processes
+    Ok(processes)
+}
+
+fn parse_lsof_output(output: &str) -> Vec<(u32, u16, String, String)> {
+    let mut bindings = Vec::new();
+    let mut seen_bindings = HashSet::new();
+    let mut pid = None;
+    let mut name = None;
+    let mut protocol = None;
+
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        let (field, value) = line.split_at(1);
+        match field {
+            "p" => pid = value.parse::<u32>().ok(),
+            "c" => name = Some(value.to_string()),
+            "P" => protocol = Some(value.to_string()),
+            "n" => {
+                let (Some(current_pid), Some(current_name), Some(current_protocol), Some(port)) =
+                    (pid, name.as_ref(), protocol.as_ref(), parse_port(value))
+                else {
+                    continue;
+                };
+                let binding = (current_pid, port, current_protocol.clone());
+
+                if seen_bindings.insert(binding) {
+                    bindings.push((
+                        current_pid,
+                        port,
+                        current_protocol.clone(),
+                        current_name.clone(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    bindings.sort_by_key(|(_, port, _, _)| *port);
+    bindings
+}
+
+fn parse_port(address: &str) -> Option<u16> {
+    address.split("->").next()?.rsplit(':').next()?.parse().ok()
 }
 
 fn kill_process(pid: u32) -> io::Result<()> {
@@ -250,7 +274,7 @@ fn main() -> io::Result<()> {
 
 fn ui(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    
+
     frame.render_widget(
         Block::default().style(Style::default().bg(Color::Rgb(15, 15, 25))),
         area,
@@ -296,11 +320,15 @@ fn ui(frame: &mut Frame, app: &mut App) {
             Span::styled("⚡ ", Style::default().fg(Color::Rgb(255, 165, 0))),
             Span::styled("rip", Style::default().fg(Color::Rgb(255, 100, 100)).bold()),
             Span::styled(" — ", Style::default().fg(Color::Rgb(100, 100, 120))),
-            Span::styled("Process Killer", Style::default().fg(Color::Rgb(200, 200, 220))),
+            Span::styled(
+                "Process Killer",
+                Style::default().fg(Color::Rgb(200, 200, 220)),
+            ),
         ]),
-        Line::from(vec![
-            Span::styled("   Kill processes hogging your ports", Style::default().fg(Color::Rgb(120, 120, 140)).italic()),
-        ]),
+        Line::from(vec![Span::styled(
+            "   Kill processes hogging your ports",
+            Style::default().fg(Color::Rgb(120, 120, 140)).italic(),
+        )]),
     ];
 
     let title = Paragraph::new(title_text)
@@ -310,19 +338,30 @@ fn ui(frame: &mut Frame, app: &mut App) {
 
     let header = Line::from(vec![
         Span::styled("   ", Style::default()),
-        Span::styled("PORT", Style::default().fg(Color::Rgb(100, 200, 255)).bold()),
+        Span::styled(
+            "PORT",
+            Style::default().fg(Color::Rgb(100, 200, 255)).bold(),
+        ),
         Span::styled("      ", Style::default()),
-        Span::styled("PROTO", Style::default().fg(Color::Rgb(100, 200, 255)).bold()),
+        Span::styled(
+            "PROTO",
+            Style::default().fg(Color::Rgb(100, 200, 255)).bold(),
+        ),
         Span::styled("   ", Style::default()),
         Span::styled("PID", Style::default().fg(Color::Rgb(100, 200, 255)).bold()),
         Span::styled("       ", Style::default()),
-        Span::styled("MEMORY", Style::default().fg(Color::Rgb(100, 200, 255)).bold()),
+        Span::styled(
+            "MEMORY",
+            Style::default().fg(Color::Rgb(100, 200, 255)).bold(),
+        ),
         Span::styled("       ", Style::default()),
-        Span::styled("NAME", Style::default().fg(Color::Rgb(100, 200, 255)).bold()),
+        Span::styled(
+            "NAME",
+            Style::default().fg(Color::Rgb(100, 200, 255)).bold(),
+        ),
     ]);
-    
-    let header_widget = Paragraph::new(header)
-        .style(Style::default().bg(Color::Rgb(30, 30, 50)));
+
+    let header_widget = Paragraph::new(header).style(Style::default().bg(Color::Rgb(30, 30, 50)));
     frame.render_widget(header_widget, chunks[1]);
 
     let items: Vec<ListItem> = app
@@ -331,7 +370,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
         .enumerate()
         .map(|(idx, p)| {
             let is_selected = app.list_state.selected() == Some(idx);
-            
+
             let port_color = if p.port < 1024 {
                 Color::Rgb(255, 100, 100)
             } else if p.port < 10000 {
@@ -403,11 +442,18 @@ fn ui(frame: &mut Frame, app: &mut App) {
                 .title(Line::from(vec![
                     Span::styled(" ", Style::default()),
                     Span::styled("●", Style::default().fg(Color::Rgb(100, 255, 150))),
-                    Span::styled(" Listening Processes ", Style::default().fg(Color::Rgb(200, 200, 220)).bold()),
+                    Span::styled(
+                        " Network Processes ",
+                        Style::default().fg(Color::Rgb(200, 200, 220)).bold(),
+                    ),
                 ]))
-                .title_bottom(Line::from(vec![
-                    Span::styled(selected_info, Style::default().fg(Color::Rgb(150, 150, 170))),
-                ]).alignment(Alignment::Right))
+                .title_bottom(
+                    Line::from(vec![Span::styled(
+                        selected_info,
+                        Style::default().fg(Color::Rgb(150, 150, 170)),
+                    )])
+                    .alignment(Alignment::Right),
+                )
                 .borders(Borders::ALL)
                 .border_type(ratatui::widgets::BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Rgb(70, 70, 100)))
@@ -430,18 +476,13 @@ fn ui(frame: &mut Frame, app: &mut App) {
         .style(Style::default().bg(Color::Rgb(20, 20, 35)));
 
     let (msg_text, msg_style) = match &app.message {
-        Some(msg) if msg.contains("Killed") => (
-            msg.clone(),
-            Style::default().fg(Color::Rgb(100, 255, 150)),
-        ),
-        Some(msg) if msg.contains("Failed") => (
-            msg.clone(),
-            Style::default().fg(Color::Rgb(255, 100, 100)),
-        ),
-        Some(msg) => (
-            msg.clone(),
-            Style::default().fg(Color::Rgb(180, 180, 200)),
-        ),
+        Some(msg) if msg.contains("Killed") => {
+            (msg.clone(), Style::default().fg(Color::Rgb(100, 255, 150)))
+        }
+        Some(msg) if msg.contains("Failed") => {
+            (msg.clone(), Style::default().fg(Color::Rgb(255, 100, 100)))
+        }
+        Some(msg) => (msg.clone(), Style::default().fg(Color::Rgb(180, 180, 200))),
         None => (String::new(), Style::default()),
     };
 
@@ -455,7 +496,10 @@ fn ui(frame: &mut Frame, app: &mut App) {
     let mut help_spans = Vec::new();
     if !msg_text.is_empty() {
         help_spans.push(Span::styled(msg_text, msg_style));
-        help_spans.push(Span::styled("  │  ", Style::default().fg(Color::Rgb(70, 70, 100))));
+        help_spans.push(Span::styled(
+            "  │  ",
+            Style::default().fg(Color::Rgb(70, 70, 100)),
+        ));
     }
 
     for (i, (key, action)) in keybinds.iter().enumerate() {
@@ -480,4 +524,43 @@ fn ui(frame: &mut Frame, app: &mut App) {
         .block(status_block)
         .alignment(Alignment::Center);
     frame.render_widget(status, chunks[4]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_lsof_output, parse_port};
+
+    #[test]
+    fn parses_ports_from_ipv4_and_ipv6_addresses() {
+        assert_eq!(parse_port("*:3000"), Some(3000));
+        assert_eq!(parse_port("127.0.0.1:8080"), Some(8080));
+        assert_eq!(parse_port("[::1]:5432"), Some(5432));
+        assert_eq!(
+            parse_port("192.168.0.27:65088->104.18.32.47:443"),
+            Some(65088)
+        );
+        assert_eq!(parse_port("*:http"), None);
+    }
+
+    #[test]
+    fn parses_structured_lsof_output_without_dropping_ports() {
+        let output =
+            "p123\ncnode\nPTCP\nn*:3000\nn127.0.0.1:3001\np456\ncrust-server\nPUDP\nn*:5353\n";
+
+        assert_eq!(
+            parse_lsof_output(output),
+            vec![
+                (123, 3000, "TCP".to_string(), "node".to_string()),
+                (123, 3001, "TCP".to_string(), "node".to_string()),
+                (456, 5353, "UDP".to_string(), "rust-server".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_repeated_lsof_bindings() {
+        let output = "p123\ncnode\nPTCP\nn*:3000\nn*:3000\n";
+
+        assert_eq!(parse_lsof_output(output).len(), 1);
+    }
 }
