@@ -1,6 +1,6 @@
 [package]
 name = "rip"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
 description = "A TUI to browse running apps, ports and processes and kill them"
 license = "MIT"
