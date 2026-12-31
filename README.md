@@ -2,6 +2,9 @@
 
 A Rust TUI to browse running apps, ports and processes, and kill them. macOS.
 
+## Demo
+![Demo](demo.png)
+
 ## Install
 
 ```
